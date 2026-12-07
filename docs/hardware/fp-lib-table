@@ -1,0 +1,4 @@
+(fp_lib_table
+	(version 7)
+	(lib (name "photometer") (type "KiCad") (uri "${KIPRJMOD}/photometer.pretty") (options "") (descr ""))
+)
