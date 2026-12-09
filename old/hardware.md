@@ -39,16 +39,16 @@
 ## Рендери PCB Layout
 
 <figure>
-  <img src="img/pcb_TOP.png" alt="PCB Top Layer">
-  <figcaption align="center"><em>Рисунок 1 — Трасування верхнього шару (Top Layer): аналоговий тракт TIA, АЦП та обв'язка ESP32</em></figcaption>
+  <img src="../docs/img/V1_pcb_TOP+BOTTOM.png" alt="PCB Top and Bottom Layers">
+  <figcaption align="center"><em>Рисунок 1 — Комбінований вигляд шарів (Top + Bottom): взаємне розташування трас і перехідних отворів</em></figcaption>
 </figure>
 
 <figure>
-  <img src="img/pcb_BOTTOM.png" alt="PCB Bottom Layer">
-  <figcaption align="center"><em>Рисунок 2 — Трасування нижнього шару (Bottom Layer): суцільний полігон землі (GND plane) та силові ланцюги</em></figcaption>
+  <img src="../docs/img/V1_pcb_3D_TOP.png" alt="PCB 3D Top View">
+  <figcaption align="center"><em>Рисунок 2 — 3D-рендер верхньої сторони плати (Rev.1.0)</em></figcaption>
 </figure>
 
 <figure>
-  <img src="img/pcb_TOP+BOTTOM.png" alt="PCB Top and Bottom Layers">
-  <figcaption align="center"><em>Рисунок 3 — Комбінований вигляд шарів (Top + Bottom): взаємне розташування трас і перехідних отворів</em></figcaption>
+  <img src="../docs/img/V1_pcb_3D_BOTTOM.png" alt="PCB 3D Bottom View">
+  <figcaption align="center"><em>Рисунок 3 — 3D-рендер нижньої сторони плати (Rev.1.0)</em></figcaption>
 </figure>

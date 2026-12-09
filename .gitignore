@@ -1,3 +1,7 @@
 build/
 sdkconfig.old
 .vscode/
+*.lck
+.history/
+*-backups/
+*.bak

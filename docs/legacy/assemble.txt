@@ -1,0 +1,770 @@
+; PMC2 photometer firmware
+;
+; platform: ATtiny2313A @4.9152 MHz
+; compiler: avra 1.3.0 with latest patches
+;
+
+
+; 25.Feb.     - changed default_cmd1 definition to simple zero assignment instead of
+;               fancy construct of symbolic names, to work around the bug in avra
+;             - fixed wrong ADC command code setting in adc_read_reg
+;             - added debug conditional, USIOIF check and some other checks are
+;               skipped during simulaion
+;             - fixed incorrect loop when waiting for ADC calibration completion
+;             - fixed incorrect ADC register access sequence in ADCRDY# interrupt handler
+;             - outgoing packet header was not updated properly in the main loop, fixed
+;             - packet header is properly initialized in buf_packet and out_packet arrays
+;             - buf_packet starting index was set incorrectly in ADCRDY# interrupt
+;               handler, fixed
+;             - out_packet_cntr was intialized incorrectly when commencing the
+;               outgoing packet transmission, fixed
+;             - check for pending command flag in RXC handler was incorrect (inversed),
+;               fixed
+;             - parity check loop counting and rotation direction in RXC handler were
+;               incorrect, fixed
+;
+; 27.Feb.     - SPI data in and data out lines were swapped (also in hardware), fixed
+;             - introduced wait_ms procedure
+;             - DRDY# checking in the ADC initialization routine is replaced with
+;               the fixed time delay (this is safer, sice the code will not lock-up
+;               if the ADC fails to reset and operate properly for some reason)
+;             - introduced debug_spi conditional and SPI test loop
+;             - pull-up enabled for SPI data in (since ADC tri-states its data out
+;               between transactions)
+;             - SPI is enabled (CS# pulled low) prior to reset sequence on SCLK,
+;               the ADC now resets properly
+;
+; 28.Feb      - decreased delay in spi_cycle_byte
+;             - out_packet and buf_packet header counters are updated simultaneously
+;             - second data field offset was set incorrectly in adc_drdy, fixed
+;             - gf_command_pending flag was not cleared properly, fixed
+;
+
+.define tn2313a
+
+.include "tn2313def.inc"
+.ifdef tn2313a
+.include "tn2313adef.inc"
+.endif
+
+;===============================================================================
+; configuration options
+
+;;.define debug         ; disable some hardware flag checks, to simplify simulation
+;;.define debug_spi     ; replace ADC initialization routine with an SPI test loop
+
+;===============================================================================
+; constants definition
+
+.equ global_flags = gpior0
+.equ gf_receiving_command = 0   ; set if the first byte of command was received from the host
+.equ gf_command_pending = 1     ; set if there is a host command pending for execution
+.equ gf_half_baked = 2          ; set if the data from ADC channel 0 was read into buf_packet
+.equ gf_packet_ready = 3        ; set if the data in buf_packet is ready for transmission
+
+
+.equ packet_size = 8
+.equ command_length = 2		; this symbol is not used in the current version
+
+; ADC commands
+.equ adcmd_rdata			= 0x01
+.equ adcmd_rdatac			= 0x03
+.equ adcmd_stopc			= 0x0F
+.equ adcmd_rreg				= 0x10
+.equ adcmd_wreg				= 0x50
+.equ adcmd_selfcal		= 0xF0
+.equ adcmd_selfocal		= 0xF1
+.equ adcmd_selfgcal		= 0xF2
+.equ adcmd_sysocal		= 0xF3
+.equ adcmd_sysgcal		= 0xF4
+.equ adcmd_wakeup			= 0xFB
+.equ adcmd_dsync			= 0xFC
+.equ adcmd_sleep			= 0xFD
+.equ adcmd_reset			= 0xFE
+
+; ADC registers
+.equ adcreg_setup			= 0x00
+.equ adcreg_mux				= 0x01
+.equ adcreg_acr				= 0x02
+.equ adcreg_odac			= 0x03
+.equ adcreg_dio				= 0x04
+.equ adcreg_dir				= 0x05
+.equ adcreg_iocon			= 0x06
+.equ adcreg_ocr0			= 0x07
+.equ adcreg_ocr1			= 0x08
+.equ adcreg_ocr2			= 0x09
+.equ adcreg_fsr0			= 0x0A
+.equ adcreg_fsr1			= 0x0B
+.equ adcreg_fsr2			= 0x0C
+.equ adcreg_dor2			= 0x0D
+.equ adcreg_dor1			= 0x0E
+.equ adcreg_dor0			= 0x0F
+
+.equ mux_chan0 = 0b00000001     ; AIN1/AIN0
+.equ mux_chan1 = 0b00100011     ; AIN2/AIN3
+
+.equ crcp = 0x07		; CRC polynomial
+
+; host command fields
+.equ cmd_cur = 0
+.equ cmd_buf = 1
+.equ cmd_pga = 2
+.equ cmd_rst = 5
+.equ cmd_par0 = 6
+.equ cmd_par1 = 7
+
+; configuration defaults
+.equ default_pwm = 63
+.equ default_cur = 0
+.equ default_buf = 0
+.equ default_pga = 0
+.equ default_rst = 0
+.equ default_par0 = 0
+.equ default_par1 = 0
+
+.equ default_cmd0 = default_pwm
+.equ default_cmd1 = 0
+
+
+;===============================================================================
+; global variables
+
+.def host_cmd_buf0 = r0
+.def host_cmd_buf1 = r1
+.def host_cmd0 = r2
+.def host_cmd1 = r3
+.def buf_packet_ptr = r4
+.def out_packet_ptr = r5
+.def out_packet_cntr = r6
+.def crc_poly = r7
+
+
+;===============================================================================
+.dseg
+.org 0x60
+
+buf_packet:
+.byte packet_size
+
+out_packet:
+.byte packet_size
+
+
+;===============================================================================
+;;.eseg
+
+
+;===============================================================================
+.cseg
+
+; interrupt vectors
+		; reset
+	rjmp	reset
+		; external IRQ0
+  reti
+		; external IRQ1
+  rjmp	adc_drdy
+		; TC1 capture event
+	reti
+		; TC1 compare match A
+  reti
+		; TC1 overflow
+  reti
+		; TC0 overflow
+	reti
+		; USART rx complete
+  rjmp  host_byte_received
+		; USART data register empty
+	reti
+		; USART tx complete
+	rjmp	packet_byte_transmitted
+		; analog comparator
+	reti
+		; pin change interrupt
+  reti
+		; TC1 compare match B
+	reti
+		; TC0 compare match A
+	reti
+		; TC0 compare match B
+	reti
+		; USI start condition
+	reti
+		; USI overflow
+	reti
+		; EEPROM ready
+	reti
+		; WDT overflow
+	reti
+    ; pin change interrupt 1 (tiny2313a)
+  reti
+    ; pin change interrupt 2 (tiny2313a)
+  reti
+
+
+;===============================================================================
+; interrupt handlers
+
+host_byte_received:
+	push	r17
+	push	r16
+	in	r16, mcusr
+	push	r16
+; note: framing and data overrun errors are ignored,
+;   as well as intra-packet timeouts
+	sbic	global_flags, gf_receiving_command
+	rjmp	cmd1_received
+cmd0_received:
+	in	host_cmd_buf0, udr
+	sbi	global_flags, gf_receiving_command
+	rjmp  exit_hbr_handler
+cmd1_received:
+	in	host_cmd_buf1, udr
+	cbi	global_flags, gf_receiving_command
+; check if the previous command still pending
+  sbic  global_flags, gf_command_pending
+	rjmp  exit_hbr_handler
+; check parity
+	clr	r16
+	ldi	r17, 9            ; cmd_width0+1
+cmd0_parity_loop:
+  dec r17
+  breq  cmd0_add_parity
+	ror	host_cmd_buf0
+	brcc	cmd0_parity_loop
+	inc	r16
+  rjmp  cmd0_parity_loop
+cmd0_add_parity:
+	ror	host_cmd_buf0
+	sbrc	host_cmd_buf1, cmd_par0
+	inc	r16
+	ldi	r17, 7            ; cmd_width1+1
+cmd1_parity_loop:
+  dec r17
+  breq  cmd1_add_parity
+	ror	host_cmd_buf1
+	brcc	cmd1_parity_loop
+	inc	r16
+  rjmp  cmd1_parity_loop
+cmd1_add_parity:
+	ror	host_cmd_buf1
+	ror	host_cmd_buf1
+	ror	host_cmd_buf1
+	sbrc	host_cmd_buf1, cmd_par1
+	inc	r16
+; if parity is correct, lsb of r16 must be zero
+  sbrc  r16, 0
+	rjmp  exit_hbr_handler
+; check if the command is a request to reset
+  sbrs  host_cmd_buf1, cmd_rst
+  rjmp  enqueue_host_cmd
+; enable WDT with the shortest delay
+  ldi r16, 1 << wde
+  out wdtcr, r16
+; wait for reset
+  rjmp  sweet_dreams
+enqueue_host_cmd:
+; enqueue new command
+  movw  host_cmd1:host_cmd0, host_cmd_buf1:host_cmd_buf0
+	sbi	global_flags, gf_command_pending
+exit_hbr_handler:
+  pop r16
+  out mcusr, r16
+  pop r16
+  pop r17
+	reti
+
+
+.macro wait   ; wait (n*3-1) cycles, where n is the macro argument
+wait_loop%:
+	dec @0
+	brne	wait_loop%
+.endm
+
+adc_drdy:
+; if the previous packet is still not served, it means
+;   that something has gone terribly wrong, so exit immediately
+  sbic  global_flags, gf_packet_ready
+  reti
+	push	xl
+	push	r18
+	push	r17
+	push	r16
+	in	r16, mcusr
+	push	r16
+; switch channel
+  ldi r17, adcreg_mux
+  ldi r18, mux_chan0
+  sbis  global_flags, gf_half_baked
+  ldi r18, mux_chan1
+  rcall adc_write_reg
+; read data
+; prepare destination address	
+  mov xl, buf_packet_ptr
+  inc xl    ; skip header
+	sbic	global_flags, gf_half_baked
+  subi  xl, -3
+; send RDATA command
+	ldi	r16, adcmd_rdata
+	rcall	spi_cycle_byte
+; wait ~60 clock cycles
+	ldi	r16, (60/3)
+	wait	r16
+; read data
+	rcall	spi_cycle_byte
+	st	x+, r16
+	rcall	spi_cycle_byte
+	st	x+, r16
+	rcall	spi_cycle_byte
+	st	x, r16
+  sbic  global_flags, gf_half_baked
+  rjmp  packet_ready
+; if it was channel 0, set gf_half_baked flag
+  sbi global_flags, gf_half_baked
+  rjmp  exit_ad_handler
+packet_ready:
+; otherwise clear gf_half_baked and set gf_packet_ready
+  cbi global_flags, gf_half_baked
+  sbi global_flags, gf_packet_ready
+exit_ad_handler:
+	pop	r16
+	out	mcusr, r16
+	pop	r16
+  pop r17
+  pop r18
+  pop xl
+	reti
+
+
+packet_byte_transmitted:
+  push  xl
+	push	r16
+	in	r16, mcusr
+	push	r16
+	tst	out_packet_cntr				; if out_packet_cntr is zero, we shouldn't be here
+	breq	exit_pbt_handler
+  mov xl, out_packet_ptr
+  subi  xl, -packet_size
+	sub	xl, out_packet_cntr
+	ld	r16, x
+	out	udr, r16
+	dec	out_packet_cntr
+exit_pbt_handler:
+	pop	r16
+	out	mcusr, r16
+	pop	r16
+  pop xl
+	reti
+
+
+;===============================================================================
+; ADC communication routines
+
+spi_cycle_byte:
+; cycle single byte through the SPI bus
+; input: r16 = byte to transfer
+; output: r16 = byte received from the slave
+
+	out	usidr, r16
+	sbi	usisr, usioif
+spi_loop:
+	sbi	usicr, usitc
+; the following delay is to improve SPI link reliability,
+;   it can be decreased or removed altogether if higher
+;   data exchange speed is desirable
+  nop
+;;	rjmp	PC+1
+;;	rjmp	PC+1
+.ifndef debug
+	sbis	usisr, usioif
+	rjmp	spi_loop
+.endif
+	in	r16, usidr
+	ret
+
+
+adc_select_reg:
+	or	r16, r17
+	rcall	spi_cycle_byte
+	clr	r16
+	rjmp	spi_cycle_byte
+
+
+adc_write_reg:
+; write new value to an ADC register
+; input: r17 = register address, r18 = new value
+; output: none
+; destroys r16
+
+  ldi r16, adcmd_wreg
+  rcall adc_select_reg
+	mov	r16, r18
+	rjmp	spi_cycle_byte
+
+
+adc_read_reg:
+; read value from an ADC register
+; input: r17 = register address
+; output: r16 = register value
+
+  ldi r16, adcmd_rreg
+  rcall adc_select_reg
+  ldi r16, (60/3)
+  wait  r16
+  rjmp spi_cycle_byte
+
+
+;===============================================================================
+; general purpose routines
+
+wait_ms:
+; wait (approximately) specified number of milliseconds
+; input: r16 = delay in ms
+; output: none
+; destroys r16, r17, r18
+
+; 1 millisecond is ~4915 cycles
+  ldi r18, 6
+wait_ms_loop:
+  ser r17
+  wait  r17
+  dec r18
+  brne  wait_ms_loop
+  ldi r17, 100
+  wait  r17
+  dec r16
+  brne  wait_ms
+  ret
+
+;===============================================================================
+reset:
+  cli
+; disable WDT
+	wdr
+	in	r16, mcusr
+	cbr	r16, (1 << wdrf)		; clear WDT reset flag
+	out	mcusr, r16
+	in	r16, wdtcr
+	sbr	r16, (1 << wdce) | (1 << wde)	; enable WDT programming
+	out	wdtcr, r16
+	clr	xh                  ; top RAM address in tiny2313 is 0xDF, hence we use xh as zero
+	out	wdtcr, xh					  ; turn off WDT
+; clear global flags
+  out global_flags, xh
+; setup stack
+	ldi	r16, ramend
+	out	spl, r16
+; setup MCU sleep mode, i/o port pullups, and external interrupt triggering mode
+  ldi r16, 1 << isc11   ; pull-ups globally enabled, sleep mode is "idle",
+                        ;  falling edge on INT1 generates an IRQ
+; note: BOD is supposed to be globally disabled by the fuse,
+;  so we don't configure BODCR here
+  out mcucr, r16
+;===============================================================================
+; setup I/O lines
+;  PA0 = XTAL1 (input, no pull-up)
+;  PA1 = XTAL2 (input, no pull-up)
+;  PA2 = RESET# (input, no pull-up -> pulled up externally)
+  out ddra, xh
+  out porta, xh
+;  PB0 = AIN0 (input with pull-up)
+;  PB1 = AIN1 (input with pull-up)
+;  PB2 = OC0A (output, initially zero -> LED current set)
+;  PB3 = n/u (input with pull-up)
+;  PB4 = n/u (input with pull-up)
+;  PB5 = DI (input with pull-up)
+;  PB6 = DO (output, initially zero)
+;  PB7 = SCK (output, initially zero)
+  ldi r16, 0b11000100
+  out ddrb, r16
+  ldi r16, 0b00111011
+  out portb, r16
+;  PD0 = RXD (input with pull-up)
+;  PD1 = TXD (output, initially zero)
+;  PD2 = CKOUT (output, initially zero)
+;  PD3 = INT1 (input, no pull-up -> ADCRDY#)
+;  PD4 = (output, initially zero -> LED current range select)
+;  PD5 = n/u (input with pullup)
+;  PD6 = (output, initially one -> CS#)
+  ldi r16, 0b01010110
+  out ddrd, r16
+  ldi r16, 0b01100001
+  out portd, r16
+;===============================================================================
+; setup peripherals
+;===============================================================================
+; setup timers
+; disable timer0 and timer1 interrupts
+  out timsk, xh
+; stop timer0
+  out tccr0b, xh
+; stop timer1
+  out tccr1b, xh
+; specific initial value of TCNT0 register does not matter,
+;   so we do not set it here
+  ldi r16, default_pwm
+  out ocr0a, r16        ; OCR0A controls the PWM duty cycle
+  out ocr0b, xh
+  ldi r16, (1 << com0a1) | (1 << wgm00) | (1 << wgm01)
+; clear OC0A on CM, set on TOP; fast PWM mode, TOP = 0xFF
+  out tccr0a, r16
+  ldi r16, (1 << cs00)
+  out tccr0b, r16   ; start timer0 with no prescaler, PWM frequency = 4915200/256 = 19.2 kHz
+;===============================================================================
+; setup UART
+; disable receiver and transmitter
+  out ucsrb, xh
+; set data format
+  ldi r16, (1 << ucsz0) | (1 << ucsz1)
+  out ucsrc, r16
+; set baud rate
+  out ucsra, xh
+  out ubrrh, xh
+  ldi r16, 31       ; 9600 baud
+  out ubrrl, r16
+; enable receiver and transmitter
+  ldi r16, (1 << rxcie) | (1 << txcie) | (1 << rxen) | (1 << txen)
+  out ucsrb, r16
+;===============================================================================
+; setup USI/SPI
+  ldi r16, (1 << usiwm0) | (1 << usics0) | (1 << usics1) | (1 << usiclk)
+  out usicr, r16
+;===============================================================================
+; disable analog comparator
+  ldi r16, (1 << acd)
+  out acsr, r16
+;===============================================================================
+.ifdef tn2313a
+; switch off unused components
+	ldi	r16, (1 << prtim1)
+	out	prr, r16
+.endif
+;===============================================================================
+; initialize global variables
+	out	global_flags, xh
+	ldi	r16, default_cmd0
+	mov	host_cmd_buf0, r16
+	mov	host_cmd0, r16
+	ldi	r16, default_cmd1
+	mov	host_cmd_buf1, r16
+	mov	host_cmd1, r16
+  sts buf_packet, xh        ; set initial packet header value to zero
+  sts out_packet, xh
+	ldi	r16, buf_packet
+	mov	buf_packet_ptr, r16
+	ldi	r16, out_packet
+	mov	out_packet_ptr, r16
+	clr	out_packet_cntr
+	ldi	r16, crcp
+	mov	crc_poly, r16
+;===============================================================================
+; initialize ADC
+; activate SPI
+  cbi portd, portd6
+  ldi r16, (99/3)
+  wait  r16
+; reset by sclk timed sequence
+  sbi portb, portb7
+  ldi r16, (400/3)
+  wait  r16
+  cbi portb, portb7
+  rjmp  PC+1
+  rjmp  PC+1
+  rjmp  PC+1
+  rjmp  PC+1
+  sbi portb, portb7
+  ldi r16, (650/3)
+  wait  r16
+  cbi portb, portb7
+  rjmp  PC+1
+  rjmp  PC+1
+  rjmp  PC+1
+  rjmp  PC+1
+  sbi portb, portb7
+  ser r16
+  wait  r16
+  ldi r16, ((1150/3)-255)
+  wait  r16
+  cbi portb, portb7
+  ldi r16, (99/3)
+  wait  r16
+;; reset by RESET command (optional)
+;;  ldi r16, adcmd_reset
+;;  rcall spi_cycle_byte
+;;  ldi r16, (99/3)
+;;  wait  r16
+;===============================================================================
+.ifdef debug_spi
+; read adcreg_fsr0 in loop
+; the register should contain 0x59 (=0b01011001) after reset
+spi_test_loop:
+  ldi r17, adcreg_fsr0
+  rcall adc_read_reg
+  ser r16
+  wait  r16   ; wait ~6.5 us
+  rjmp  spi_test_loop
+.endif
+;===============================================================================
+; set up initial ADC configuration
+; initialize adcreg_setup, adcreg_mux, adcreg_acr, adcreg_odac and adcreg_iocon
+  ldi r17, adcreg_setup
+  clr r18                 ; BOCS disabled, PGA = 1
+  rcall adc_write_reg
+                          ; no ODAC offet
+  ldi r17, adcreg_odac
+  rcall adc_write_reg
+  ldi r17, adcreg_iocon
+                          ; all data pins are configured as analog inputs
+  rcall adc_write_reg
+  ldi r17, adcreg_mux
+  ldi r18, mux_chan0      ; select ADC0 for positive, ADC1 for negative input
+  rcall adc_write_reg
+  ldi r17, adcreg_acr
+  ldi r18, 0b00100001     ; bipolar output, SPEED = 1 (19.2 kHz), buffer disabled, DR = 01 (7.5 Hz)
+  rcall adc_write_reg
+; self-calibrate
+  ldi r16, adcmd_selfcal
+  rcall spi_cycle_byte
+; wait for at least two DRDY# cycles
+.ifndef debug
+  ldi r16, 200
+  rcall wait_ms
+  ldi r16, 200
+  rcall wait_ms
+.else
+  ldi r16, 3
+  rcall wait_ms
+.endif
+;===============================================================================
+; enable external interrupts
+	ldi	r16, (1 << int1)
+	out	gimsk, r16
+;===============================================================================
+; clear pending interrupts
+  ser r16
+; external interrupts
+  out gifr, r16
+; timer interrupts
+  out tifr, r16
+; USART
+  sbi ucsra, txc
+;;clear_udr_loop:
+;;  in  r16, udr
+;;  sbis  ucsra, udre
+;;  rjmp  clear_udr_loop
+; USI
+  ldi r16, (1 << usisif) | (1 << usioif) | (1 << usipf)
+  out usisr, r16
+; analog comparator
+  sbi acsr, aci
+;===============================================================================
+; enable interrupts globally, and enter main loop
+  sei
+main:
+; disable CPU sleep mode
+  in  r16, mcucr
+  cbr r16, 1 << se
+  out mcucr, r16
+;===============================================================================
+; check if there is a data packet ready to be sent
+  sbis  global_flags, gf_packet_ready
+  rjmp  process_host_command
+	cli
+	cbi	global_flags, gf_packet_ready
+; check if the previous packet completely send out
+  tst out_packet_cntr
+	brne	ignore_baked_packet
+; swap packet buffers
+	mov	r16, buf_packet_ptr
+	mov	buf_packet_ptr, out_packet_ptr
+	mov	out_packet_ptr, r16
+; update outgoing packet header and crc
+  mov xl, buf_packet_ptr
+  ld  r16, x
+  subi  r16, -(1 << 3)  ; update counter in the buf_packet
+  st  x, r16
+  mov xl, out_packet_ptr
+  ld  r16, x
+  subi  r16, -(1 << 3)  ; update counter in the out_packet - the counters must be in sync
+  st  x, r16
+	clr	r17		  ; high-nibble of r17 is the byte counter, low-nibble is the bit counter
+	subi	xl, -packet_size+1
+  st  x, r17  ; pre-set CRC field to zero
+	mov	xl, out_packet_ptr
+	ser	r16
+crc_loop:
+	ld	r18, x+
+crc_byte_loop:
+	lsl	r18
+	rol	r16
+	brcc	skip_xor
+	eor	r16, crc_poly
+skip_xor:
+	inc	r17
+	sbrs	r17, 3
+	rjmp	crc_byte_loop
+	andi	r17, 0xF0
+; note: the loop is hard-coded for an 8-byte packet,
+;   if the packet_size is changed in the future, this code
+;   should be rewritten
+	subi	r17, -(1 << 4)
+	sbrs	r17, 7
+	rjmp	crc_loop
+; store new CRC value
+	st  -x, r16
+; commence transmission
+	ldi	r16, packet_size-1
+	mov	out_packet_cntr, r16
+	mov	xl, out_packet_ptr
+	ld	r16, x
+	out	udr, r16
+ignore_baked_packet:
+	sei
+;===============================================================================
+process_host_command:
+; check if there is a host command waiting to be executed
+  sbis  global_flags, gf_command_pending
+  rjmp  sweet_dreams
+  sbic  global_flags, gf_half_baked   ; only execute command if the data packet is fully processed
+  rjmp  sweet_dreams
+; execute command
+	cli		; to prevent ADCRDY# interrupt during the ADC configuration update
+	out	ocr0a, host_cmd0
+; set current range
+	sbrs	host_cmd1, cmd_cur
+	cbi	portd, portd4
+	sbrc	host_cmd1, cmd_cur
+	sbi	portd, portd4
+; switch ADC buffer
+	ldi	r17, adcreg_acr
+	rcall	adc_read_reg
+	sbrs	host_cmd1, cmd_buf
+	cbr	r16, (1 << 4)		; bufen
+	sbrc	host_cmd1, cmd_buf
+	sbr	r16, (1 << 4)		; bufen
+	mov	r18, r16
+	rcall	adc_write_reg
+; set PGA gain, and update buf_packet header
+  mov xl, buf_packet_ptr
+	mov	r18, host_cmd1
+	lsr	r18
+	lsr	r18
+	andi	r18, 0b00000111   ; r18 = specified gain code
+  ld  r19, x
+  andi  r19, 0b11111000
+  or  r19, r18            ; update gain code in the packet header
+  st  x, r19
+	ldi	r17, adcreg_setup
+	rcall	adc_read_reg
+	andi	r16, 0b11111000
+	or	r18, r16
+	rcall	adc_write_reg
+; clear pending command flag
+  cbi global_flags, gf_command_pending
+	sei
+sweet_dreams:
+  in  r16, mcucr
+  sbr r16, 1 << se
+  out mcucr, r16
+  sleep
+  rjmp  main
